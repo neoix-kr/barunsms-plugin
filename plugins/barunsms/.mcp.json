@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "barunsms": {
+      "type": "http",
+      "url": "https://barunsms.com/api/v1/mcp",
+      "headers": {
+        "Authorization": "Bearer ${user_config.api_key}"
+      }
+    }
+  }
+}

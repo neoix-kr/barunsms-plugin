@@ -1,0 +1,12 @@
+{
+  "name": "barunsms",
+  "description": "바른문자에서 문자와 카카오 알림톡을 보내는 플러그인입니다.",
+  "owner": { "name": "바른문자", "email": "help@barunsms.com" },
+  "plugins": [
+    {
+      "name": "barunsms",
+      "source": "./plugins/barunsms",
+      "description": "바른문자 계정으로 문자와 카카오 알림톡을 미리 보고 보내고, 예약과 결과, 주소록을 관리합니다."
+    }
+  ]
+}

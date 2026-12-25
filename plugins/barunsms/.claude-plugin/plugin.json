@@ -1,0 +1,28 @@
+{
+  "name": "barunsms",
+  "displayName": "바른문자",
+  "version": "1.0.0",
+  "description": "바른문자 계정으로 문자와 카카오 알림톡을 미리 보고 보내고, 예약과 결과, 주소록을 관리하고, 알림톡 채널과 템플릿을 신청합니다.",
+  "author": {
+    "name": "바른문자",
+    "email": "help@barunsms.com",
+    "url": "https://barunsms.com"
+  },
+  "homepage": "https://barunsms.com/docs/plugin",
+  "keywords": [
+    "문자",
+    "SMS",
+    "알림톡",
+    "바른문자",
+    "barunsms"
+  ],
+  "userConfig": {
+    "api_key": {
+      "type": "string",
+      "title": "바른문자 API 키",
+      "description": "바른문자 홈페이지의 「API 연동」에서 발급한 키입니다. 대화창에는 적지 말고 여기에만 넣어 주세요.",
+      "required": true,
+      "sensitive": true
+    }
+  }
+}
