@@ -1,0 +1,39 @@
+{
+  "name": "barunsms",
+  "version": "1.1.0",
+  "description": "바른문자 계정으로 문자와 카카오 알림톡을 미리 보고 보내고, 예약과 결과, 주소록을 관리하고, 알림톡 채널과 템플릿을 신청합니다.",
+  "author": {
+    "name": "바른문자",
+    "email": "help@barunsms.com",
+    "url": "https://barunsms.com"
+  },
+  "homepage": "https://barunsms.com/docs/plugin",
+  "keywords": [
+    "문자",
+    "SMS",
+    "알림톡",
+    "바른문자",
+    "barunsms"
+  ],
+  "skills": "./skills/",
+  "mcpServers": "./codex.mcp.json",
+  "interface": {
+    "displayName": "바른문자",
+    "shortDescription": "문자와 카카오 알림톡 보내기",
+    "longDescription": "바른문자 계정으로 문자와 카카오 알림톡을 미리 보고 보내고, 예약과 결과, 주소록을 관리하고, 알림톡 채널과 템플릿을 신청합니다. 보내기 전에 받는 분 수와 금액, 나갈 글을 먼저 확인합니다.",
+    "developerName": "바른문자",
+    "category": "Productivity",
+    "capabilities": [
+      "Read",
+      "Write"
+    ],
+    "websiteURL": "https://barunsms.com",
+    "privacyPolicyURL": "https://barunsms.com/privacy",
+    "termsOfServiceURL": "https://barunsms.com/terms",
+    "defaultPrompt": [
+      "바른문자 잔액과 쓸 수 있는 발신번호를 알려 줘",
+      "내일 아침 9시에 갈 예약 안내 문자를 미리보기로 보여 줘",
+      "알림톡 템플릿 검수가 어떻게 됐는지 봐 줘"
+    ]
+  }
+}

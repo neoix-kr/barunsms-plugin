@@ -1,0 +1,12 @@
+{
+  "name": "barunsms",
+  "interface": { "displayName": "바른문자" },
+  "plugins": [
+    {
+      "name": "barunsms",
+      "source": { "source": "local", "path": "./plugins/barunsms" },
+      "policy": { "installation": "AVAILABLE", "authentication": "ON_INSTALL" },
+      "category": "Productivity"
+    }
+  ]
+}

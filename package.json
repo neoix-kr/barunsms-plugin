@@ -1,0 +1,9 @@
+{
+  "name": "barunsms-plugin",
+  "version": "1.1.0",
+  "description": "바른문자를 컴퓨터에 있는 AI 도구에 한 번에 연결합니다.",
+  "bin": { "barunsms": "bin/barunsms.mjs" },
+  "files": ["bin/"],
+  "engines": { "node": ">=18" },
+  "scripts": { "test": "node --test" }
+}

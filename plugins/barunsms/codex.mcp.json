@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "barunsms": {
+      "type": "http",
+      "url": "https://barunsms.com/api/v1/mcp",
+      "bearer_token_env_var": "BARUNSMS_API_KEY"
+    }
+  }
+}
