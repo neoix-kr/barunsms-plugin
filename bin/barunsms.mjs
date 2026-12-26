@@ -11,8 +11,8 @@ import { StringDecoder } from 'node:string_decoder'
 export const NAME = 'barunsms'
 export const DEFAULT_URL = 'https://barunsms.com/api/v1/mcp'
 export const PLACEHOLDER = '<내 API 키>'
-const SAY = '도구를 새로 열고 「바른문자 잔액이랑 쓸 수 있는 발신번호 알려 줘」라고 말해 보세요.'
-const IP_NOTE = 'API 키의 「허용 IP」에 이 컴퓨터의 인터넷 IP가 들어 있어야 연결됩니다.'
+const SAY = '도구를 새로 열고 「바른문자 잔액이랑 쓸 수 있는 발신번호 알려 줘」라고 말해 보세요. 잔액이 나오면 연결된 것입니다.'
+const IP_NOTE = '허용 IP에 없다고 나오면, 함께 나온 IP를 홈페이지의 「API 연동」에서 키의 「허용 IP」에 추가해 주세요.'
 
 /** 사용자에게 그대로 보여 줄 수 있는 말만 담는 오류. 키가 섞이지 않게 직접 쓴 글만 넣습니다. */
 export class Notice extends Error {
@@ -36,13 +36,20 @@ export function serverUrl(env) {
   return u.href
 }
 
-/** 키에 쓸 수 있는 글자만 받습니다. 빈칸, 줄바꿈, 따옴표는 여기서 모두 걸립니다. */
+/** 서버가 받는 키의 모양만 받습니다. 빈칸, 줄바꿈, 따옴표와 다른 서비스의 키는 여기서 모두 걸립니다. */
 export function checkKey(key) {
   if (!key) throw new Notice('API 키가 비어 있습니다.')
-  if (!/^[A-Za-z0-9._~+/=-]+$/.test(key)) {
-    throw new Notice('API 키에 빈칸, 줄바꿈, 따옴표나 다른 글자가 섞여 있습니다. 키만 다시 복사해 주세요.')
+  if (!/^bmk_(live|test)_[A-Za-z0-9]+$/.test(key)) {
+    throw new Notice('이 키로는 연결할 수 없습니다. bmk_live_로 시작하는 API 키를 빈칸이나 줄바꿈 없이 넣어 주세요.')
   }
   return key
+}
+
+/** sudo 로 돌리면 설정 파일의 주인이 root 로 바뀌어, 도구가 자기 설정을 읽지 못하게 됩니다. */
+export function refuseSudo(env, uid = process.getuid?.()) {
+  if (uid === 0 && env.SUDO_UID && env.SUDO_UID !== '0') {
+    throw new Notice('sudo를 빼고 다시 실행해 주세요. sudo로 실행하면 AI 도구가 설정 파일을 읽지 못할 수 있습니다.')
+  }
 }
 
 // ───────── 위치 찾기 ─────────
@@ -62,6 +69,7 @@ export function locations({ env, platform, home }) {
   return {
     claudeDir: env.CLAUDE_CONFIG_DIR || h('.claude'),
     claudeState: env.CLAUDE_CONFIG_DIR ? p.join(env.CLAUDE_CONFIG_DIR, '.claude.json') : h('.claude.json'),
+    claudeSettings: p.join(env.CLAUDE_CONFIG_DIR || h('.claude'), 'settings.json'),
     codexHome,
     codex: p.join(codexHome, 'config.toml'),
     gemini: p.join(geminiDir, 'settings.json'),
@@ -135,9 +143,14 @@ function realTarget(file) {
 }
 
 function readText(file) {
-  try { return fs.readFileSync(file, 'utf8') } catch (e) {
+  let bytes
+  try { bytes = fs.readFileSync(file) } catch (e) {
     if (e.code === 'ENOENT') return null
     throw new Notice('설정 파일을 읽지 못했습니다. 파일 권한을 확인해 주세요.')
+  }
+  // 다른 방식으로 저장된 파일을 고쳐 쓰면 한글이 깨집니다.
+  try { return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes) } catch {
+    throw new Notice('설정 파일이 UTF-8로 저장되어 있지 않아 그대로 두었습니다.')
   }
 }
 
@@ -160,22 +173,19 @@ function writeAtomic(target, text, mode) {
 }
 
 /** 고치기 전 사본을 남기고 새 글을 넣습니다. 사본에는 키를 남기지 않습니다. */
-function saveConfig(file, oldText, newText, key) {
+function saveConfig(file, oldText, newText) {
   const target = realTarget(file)
   fs.mkdirSync(path.dirname(target), { recursive: true })
   let mode = 0o600
   if (oldText !== null) {
     // 이미 있던 파일은 주인 읽기와 쓰기 안에서만 둡니다. 넓히지 않습니다.
     mode = (fs.statSync(target).mode & 0o600) || 0o600
-    writeAtomic(`${file}.barunsms-backup`, maskKeys(oldText, key), 0o600)
+    writeAtomic(`${file}.barunsms-backup`, maskKeys(oldText), 0o600)
   }
   writeAtomic(target, newText, mode)
 }
 
-export function maskKeys(text, key) {
-  const masked = text.replace(/bmk_(live|test)_[A-Za-z0-9]+/g, PLACEHOLDER)
-  return key ? masked.replaceAll(key, PLACEHOLDER) : masked
-}
+export const maskKeys = (text) => text.replace(/bmk_[a-z]+_[A-Za-z0-9]+/g, PLACEHOLDER)
 
 // ───────── JSON: 우리 항목의 글자만 바꿉니다 ─────────
 
@@ -414,36 +424,37 @@ export function tomlRemove(text) {
 
 // ───────── 도구 아홉 가지 ─────────
 
-/** 설정 파일을 읽어 change 로 바꾼 뒤, 달라졌을 때만 저장합니다. */
-function editFile(ctx, file, change, manual) {
-  const old = readText(realTarget(file))
-  let next
+/** 설정 파일을 읽어 change 로 바꾼 뒤, 달라졌을 때만 저장합니다. 못 고치면 직접 넣을 내용(manual)을 오류에 붙입니다. */
+function editFile(file, change, manual) {
   try {
-    next = change(old ?? '')
+    const old = readText(realTarget(file))
+    const next = change(old ?? '')
+    if (next === (old ?? '')) return false
+    saveConfig(file, old, next)
+    return true
   } catch (e) {
-    if (e instanceof Notice) e.manual = manual
+    e.manual = manual
     throw e
   }
-  if (next === (old ?? '')) return false
-  saveConfig(file, old, next, ctx.key)
-  return true
 }
 
-/** JSON 설정 파일 한 곳. keys 는 우리 항목의 자리입니다. */
-function jsonTarget(file, keys, entry, extraRemove = []) {
+/** JSON 설정 파일 한 곳. keys 는 우리 항목의 자리, stale 은 다른 판에서 쓰던 자리입니다. */
+function jsonTarget(file, keys, entry, stale = []) {
+  const drop = (t, list) => list.reduce((s, k) => jsonRemove(s, k), t)
   const manual = (value) => {
     const whole = keys.reduceRight((v, k) => ({ [k]: v }), value)
     return `${file}\n${JSON.stringify(whole, null, 2)}`
   }
   return {
-    add: (ctx) => editFile(ctx, file, (t) => jsonSet(t, keys, entry(ctx.url, ctx.key)), manual(entry(ctx.url, PLACEHOLDER))),
-    remove: (ctx) => readText(realTarget(file)) !== null &&
-      editFile(ctx, file, (t) => [keys, ...extraRemove].reduce((s, k) => jsonRemove(s, k), t), `${file} 에서 「${NAME}」 항목을 지워 주세요.`),
+    add: (ctx) => editFile(file, (t) => jsonSet(drop(t, stale), keys, entry(ctx.url, ctx.key)), manual(entry(ctx.url, PLACEHOLDER))),
+    remove: () => editFile(file, (t) => drop(t, [keys, ...stale]), `${file} 에서 「${NAME}」 항목을 지워 주세요.`),
   }
 }
 
 const auth = (key) => ({ Authorization: `Bearer ${key}` })
 const byUrl = (field, extra = {}) => (url, key) => ({ ...extra, [field]: url, headers: auth(key) })
+
+const CLAUDE_PLUGIN = `${NAME}@${NAME}`
 
 function claudeHas(ctx) {
   const text = readText(ctx.loc.claudeState)
@@ -451,23 +462,29 @@ function claudeHas(ctx) {
   try { return Boolean(JSON.parse(text).mcpServers?.[NAME]) } catch { return null }
 }
 
+/** 클로드 코드는 직접 넣은 서버를 플러그인보다 먼저 씁니다. 둘 다 두면 플러그인에 넣은 키가 쓰이지 않습니다. */
+function claudePlugin(ctx) {
+  try { return Boolean(JSON.parse(readText(ctx.loc.claudeSettings)).enabledPlugins[CLAUDE_PLUGIN]) } catch { return false }
+}
+
 const claude = {
   add(ctx) {
-    const cmd = ctx.found.command
-    if (!cmd) throw new Notice('「claude」 명령을 찾지 못했습니다.')
     const had = claudeHas(ctx)
+    if (had === false && claudePlugin(ctx)) {
+      return `플러그인으로 이미 설치되어 있습니다. 키를 넣거나 바꾸려면 클로드 코드에 「/plugin configure ${CLAUDE_PLUGIN}」를 입력해 주세요.`
+    }
+    const manual = `claude mcp add --transport http --scope user ${NAME} ${ctx.url} --header "Authorization: Bearer ${PLACEHOLDER}"`
+    const cmd = ctx.found.command
+    if (!cmd) throw new Notice('「claude」 명령을 찾지 못했습니다.', manual)
     if (had !== false) run(ctx, cmd, ['mcp', 'remove', '--scope', 'user', NAME])
     const r = run(ctx, cmd, ['mcp', 'add', '--transport', 'http', '--scope', 'user', NAME, ctx.url, '--header', `Authorization: Bearer ${ctx.key}`])
-    if (!r.ok) {
-      throw new Notice(
-        '「claude mcp add」 명령이 실패했습니다.' + (had ? ' 전에 있던 연결은 지워졌습니다.' : ''),
-        `claude mcp add --transport http --scope user ${NAME} ${ctx.url} --header "Authorization: Bearer ${PLACEHOLDER}"`,
-      )
-    }
+    if (!r.ok) throw new Notice('「claude mcp add」 명령이 실패했습니다.' + (had ? ' 전에 있던 연결은 지워졌습니다.' : ''), manual)
     return true
   },
   remove(ctx) {
-    if (claudeHas(ctx) === false) return false
+    if (claudeHas(ctx) === false) {
+      return claudePlugin(ctx) && `플러그인으로 설치되어 있습니다. 지우려면 터미널에서 「claude plugin uninstall ${CLAUDE_PLUGIN}」를 실행해 주세요.`
+    }
     const manual = `claude mcp remove --scope user ${NAME}`
     if (!ctx.found.command) throw new Notice('「claude」 명령을 찾지 못했습니다.', manual)
     if (!run(ctx, ctx.found.command, ['mcp', 'remove', '--scope', 'user', NAME]).ok) throw new Notice('「claude mcp remove」 명령이 실패했습니다.', manual)
@@ -478,12 +495,11 @@ const claude = {
 const codex = {
   add(ctx) {
     const { codex: file } = ctx.loc
-    return editFile(ctx, file, (t) => tomlSet(t, ctx.url, ctx.key), `${file}\n${codexBlock(ctx.url, PLACEHOLDER).trimEnd()}`)
+    return editFile(file, (t) => tomlSet(t, ctx.url, ctx.key), `${file}\n${codexBlock(ctx.url, PLACEHOLDER).trimEnd()}`)
   },
   remove(ctx) {
     const { codex: file } = ctx.loc
-    if (readText(realTarget(file)) === null) return false
-    return editFile(ctx, file, tomlRemove, `${file} 에서 「[mcp_servers.${NAME}]」 부분을 지워 주세요.`)
+    return editFile(file, tomlRemove, `${file} 에서 「[mcp_servers.${NAME}]」 부분을 지워 주세요.`)
   },
 }
 
@@ -507,6 +523,7 @@ function opencodeVersion(ctx) {
   return m ? Number(m[1]) : 1
 }
 
+// 편집기는 명령이 아니라 설정 폴더와 앱으로 찾습니다. 커서를 깔면 「code」 명령도 생기는 것처럼, 명령만으로는 어느 편집기인지 알 수 없습니다.
 export const TOOLS = [
   { id: 'claude', label: '클로드 코드', commands: ['claude'], paths: (l) => [l.claudeDir], apps: [], make: () => claude },
   { id: 'codex', label: '코덱스', commands: ['codex'], paths: (l) => [l.codexHome], apps: ['Codex.app'], make: () => codex },
@@ -516,33 +533,32 @@ export const TOOLS = [
     make: (ctx) => jsonTarget(ctx.loc.gemini, ['mcpServers', NAME], byUrl('httpUrl')),
   },
   {
-    id: 'vscode', label: 'VS Code·코파일럿', commands: ['code', 'copilot'], paths: (l) => [l.codeUser, l.copilotHome], apps: ['Visual Studio Code.app'],
+    id: 'vscode', label: 'VS Code·코파일럿', commands: [], paths: (l) => [l.codeUser, l.copilotHome], apps: ['Visual Studio Code.app'],
     make: (ctx) => {
       const targets = []
-      const has = (cmd) => which(cmd, ctx.env, ctx.platform)
-      if (has('code') || fs.existsSync(ctx.loc.codeUser) || ctx.hasApp('Visual Studio Code.app')) {
+      if (fs.existsSync(ctx.loc.codeUser) || ctx.hasApp('Visual Studio Code.app')) {
         targets.push(jsonTarget(ctx.loc.vscode, ['servers', NAME], byUrl('url', { type: 'http' })))
       }
-      if (has('copilot') || fs.existsSync(ctx.loc.copilotHome)) {
+      if (fs.existsSync(ctx.loc.copilotHome)) {
         targets.push(jsonTarget(ctx.loc.copilot, ['mcpServers', NAME], (url, key) => ({ type: 'http', url, headers: auth(key), tools: ['*'] })))
       }
       return several(targets)
     },
   },
   {
-    id: 'cursor', label: '커서', commands: ['cursor'], paths: (l) => [l.cursorDir], apps: ['Cursor.app'],
+    id: 'cursor', label: '커서', commands: [], paths: (l) => [l.cursorDir], apps: ['Cursor.app'],
     make: (ctx) => jsonTarget(ctx.loc.cursor, ['mcpServers', NAME], byUrl('url')),
   },
   {
-    id: 'windsurf', label: '윈드서프', commands: ['windsurf'], paths: (l) => [l.windsurfDir], apps: ['Windsurf.app'],
+    id: 'windsurf', label: '윈드서프', commands: [], paths: (l) => [l.windsurfDir], apps: ['Windsurf.app'],
     make: (ctx) => jsonTarget(ctx.loc.windsurf, ['mcpServers', NAME], byUrl('serverUrl')),
   },
   {
-    id: 'antigravity', label: '안티그래비티', commands: ['antigravity', 'agy'], paths: (l) => [l.antigravityDir, l.antigravity], apps: ['Antigravity.app'],
+    id: 'antigravity', label: '안티그래비티', commands: ['agy'], paths: (l) => [l.antigravityDir, l.antigravity], apps: ['Antigravity.app'],
     make: (ctx) => jsonTarget(ctx.loc.antigravity, ['mcpServers', NAME], byUrl('serverUrl')),
   },
   {
-    id: 'kiro', label: '키로', commands: ['kiro', 'kiro-cli'], paths: (l) => [l.kiroDir], apps: ['Kiro.app'],
+    id: 'kiro', label: '키로', commands: ['kiro-cli'], paths: (l) => [l.kiroDir], apps: ['Kiro.app'],
     make: (ctx) => jsonTarget(ctx.loc.kiro, ['mcpServers', NAME], byUrl('url')),
   },
   {
@@ -551,7 +567,7 @@ export const TOOLS = [
       const { opencode, opencodeJsonc } = ctx.loc
       // .jsonc 만 있는 컴퓨터에 새 파일을 하나 더 만들지 않습니다.
       const file = !fs.existsSync(opencode) && fs.existsSync(opencodeJsonc) ? opencodeJsonc : opencode
-      const entry = (url, key) => ({ type: 'remote', url, oauth: false, headers: auth(key), enabled: true })
+      const entry = (url, key) => ({ type: 'remote', url, oauth: false, headers: auth(key) })
       const v2 = ['mcp', 'servers', NAME]
       const v1 = ['mcp', NAME]
       const keys = opencodeVersion(ctx) >= 2 ? v2 : v1
@@ -675,15 +691,19 @@ async function choose(found) {
 }
 
 async function readKey(env) {
-  if (env.BARUNSMS_API_KEY !== undefined && env.BARUNSMS_API_KEY !== '') return checkKey(env.BARUNSMS_API_KEY)
+  if (env.BARUNSMS_API_KEY) {
+    say('\n환경 변수 BARUNSMS_API_KEY에 있는 키를 넣습니다.')
+    return checkKey(env.BARUNSMS_API_KEY)
+  }
   if (!process.stdin.isTTY) throw new Notice('API 키를 입력받을 수 없는 곳입니다. 환경 변수 BARUNSMS_API_KEY에 담아 주세요.')
-  say('\n홈페이지의 「API 연동」에서 만든 API 키를 붙여 넣고 엔터를 눌러 주세요. 글자는 화면에 보이지 않습니다.')
+  say('\n홈페이지의 「AI 플러그인 연결」이나 「API 연동」에서 만든 API 키를 붙여 넣고 엔터를 눌러 주세요. 글자는 화면에 보이지 않습니다.')
   return checkKey(await ask('API 키: ', true))
 }
 
 export async function main(argv = process.argv.slice(2), env = process.env, platform = process.platform) {
   const opts = parseArgs(argv)
   if (opts.help) { say(HELP); return 0 }
+  if (!opts.list) refuseSudo(env)
 
   const home = (platform === 'win32' ? env.USERPROFILE : env.HOME) || os.homedir()
   // BARUNSMS_APPS_DIR 는 시험할 때 앱 폴더를 바꾸는 데만 씁니다.
@@ -726,7 +746,9 @@ export async function main(argv = process.argv.slice(2), env = process.env, plat
     const label = f.tool.label
     try {
       const changed = f.tool.make(ctx)[opts.remove ? 'remove' : 'add'](ctx)
-      if (!opts.remove) { done++; say(green(`${label}: 연결했습니다`) + (changed ? '' : ' (이미 같은 내용이 있습니다)')) }
+      // 글이 돌아오면 손대지 않은 까닭입니다.
+      if (typeof changed === 'string') say(`${label}: 건너뛰었습니다. ${changed}`)
+      else if (!opts.remove) { done++; say(green(`${label}: 설정을 넣었습니다`) + (changed ? '' : ' (이미 같은 내용이 있습니다)')) }
       else if (changed) { done++; say(green(`${label}: 연결을 끊었습니다`)) }
       else say(`${label}: 건너뛰었습니다. 연결한 것이 없습니다.`)
     } catch (e) {

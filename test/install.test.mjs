@@ -7,11 +7,11 @@ import os from 'node:os'
 import path from 'node:path'
 import { spawnSync, spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
-import { checkKey, serverUrl, locations, which, spawnSpec, jsonSet, jsonRemove, tomlSet, tomlRemove, parseArgs, maskKeys, DEFAULT_URL } from '../bin/barunsms.mjs'
+import { checkKey, refuseSudo, serverUrl, locations, which, spawnSpec, jsonSet, jsonRemove, tomlSet, tomlRemove, parseArgs, maskKeys, DEFAULT_URL } from '../bin/barunsms.mjs'
 
 const BIN = fileURLToPath(new URL('../bin/barunsms.mjs', import.meta.url))
 const URL_TEST = 'http://127.0.0.1:3099/api/v1/mcp'
-const KEY = 'barun-test-key-0001'
+const KEY = 'bmk_test_' + 'A1b2'.repeat(8)
 
 // 가짜 claude: 받은 인자를 적고, 일부러 키를 오류 출력에 흘립니다.
 const FAKE_CLAUDE = `#!${process.execPath}
@@ -87,7 +87,7 @@ const JSON_TOOLS = [
   ['kiro', 'kiro', 'mcpServers', { url: URL_TEST }],
   ['vscode', 'vscode', 'servers', { type: 'http', url: URL_TEST }],
   ['vscode', 'copilot', 'mcpServers', { type: 'http', url: URL_TEST, tools: ['*'] }],
-  ['opencode', 'opencode', 'mcp', { type: 'remote', url: URL_TEST, oauth: false, enabled: true }],
+  ['opencode', 'opencode', 'mcp', { type: 'remote', url: URL_TEST, oauth: false }],
 ]
 const headers = { Authorization: `Bearer ${KEY}` }
 
@@ -103,7 +103,7 @@ test('아홉 도구를 붙이고, 두 번 돌려도 하나이며, 떼면 처음 
   setupAll(s)
   const first = s.cli(['--all'])
   assert.equal(first.code, 0, first.out)
-  assert.equal(first.out.match(/연결했습니다/g).length, 9, first.out)
+  assert.equal(first.out.match(/설정을 넣었습니다/g).length, 9, first.out)
 
   const snapshot = () => [...JSON_TOOLS.map(([, f]) => read(s.loc[f])), read(s.loc.codex)]
   const added = snapshot()
@@ -162,8 +162,21 @@ test('주석이 있거나 깨진 JSON 은 덮지 않고 넣을 내용을 보여 
     assert.equal(read(s.loc.cursor), bad)
     assert.ok(!fs.existsSync(s.loc.cursor + '.barunsms-backup'))
     assert.match(r.out, /<내 API 키>/)
-    assert.match(r.out, /키로: 연결했습니다/)
+    assert.match(r.out, /키로: 설정을 넣었습니다/)
   }
+})
+
+test('쓸 수 없는 폴더면 그대로 두고 넣을 내용을 보여 줍니다', { skip: process.getuid?.() === 0 }, (t) => {
+  const s = sandbox(t)
+  s.write(s.loc.cursor, '{}')
+  fs.chmodSync(s.loc.cursorDir, 0o500)
+  const r = s.cli(['--all'])
+  fs.chmodSync(s.loc.cursorDir, 0o700)
+  assert.equal(r.code, 1)
+  assert.match(r.out, /설정을 쓰지 못했습니다\(EACCES\)/)
+  assert.match(r.out, /직접 넣거나 고칠 내용[\s\S]*<내 API 키>/)
+  assert.deepEqual(fs.readdirSync(s.loc.cursorDir), ['mcp.json'])
+  assert.equal(read(s.loc.cursor), '{}')
 })
 
 test('심볼릭 링크는 가리키는 파일을 고치고 링크는 남깁니다', (t) => {
@@ -180,19 +193,42 @@ test('심볼릭 링크는 가리키는 파일을 고치고 링크는 남깁니�
 
 test('사본에는 키를 남기지 않습니다', (t) => {
   const s = sandbox(t)
-  const key = 'bmk_test_' + 'A1b2'.repeat(8)
   s.write(s.loc.cursor, '{}')
-  s.cli(['--all'], { BARUNSMS_API_KEY: key })
+  s.write(s.loc.codex, '')
+  s.cli(['--all'])
   s.cli(['--remove'], { BARUNSMS_API_KEY: '' })
-  assert.ok(!read(s.loc.cursor + '.barunsms-backup').includes(key))
-  assert.ok(!read(s.loc.cursor).includes(key))
-  assert.equal(maskKeys(`Bearer ${key}`), 'Bearer <내 API 키>')
+  for (const f of [s.loc.cursor, s.loc.codex]) {
+    assert.ok(!read(f).includes(KEY), f)
+    assert.ok(!read(f + '.barunsms-backup').includes(KEY), f)
+  }
+  assert.equal(maskKeys(`Bearer ${KEY}, bmk_otp_Zz9`), 'Bearer <내 API 키>, <내 API 키>')
+})
+
+test('UTF-8 이 아닌 설정 파일은 손대지 않고 넣을 내용을 보여 줍니다', (t) => {
+  // 한글 윈도우의 CP949 로 적은 「메모」, 파워셸이 만드는 UTF-16
+  const cp949 = Buffer.from([0xb8, 0xde, 0xb8, 0xf0])
+  for (const [name, bytes] of [
+    ['cursor', Buffer.concat([Buffer.from('{ "'), cp949, Buffer.from('": 1 }')])],
+    ['codex', Buffer.concat([Buffer.from('# '), cp949, Buffer.from('\nmodel = "o3"\n')])],
+    ['codex', Buffer.from('\ufeffmodel = "o3"\n', 'utf16le')],
+  ]) {
+    const s = sandbox(t)
+    s.write(s.loc[name], bytes)
+    for (const args of [['--all'], ['--remove']]) {
+      const r = s.cli(args)
+      assert.equal(r.code, 1, r.out)
+      assert.match(r.out, /UTF-8로 저장되어 있지 않아/)
+      assert.match(r.out, /직접 넣거나 고칠 내용/)
+      assert.deepEqual(fs.readFileSync(s.loc[name]), bytes, name)
+      assert.ok(!fs.existsSync(s.loc[name] + '.barunsms-backup'))
+    }
+  }
 })
 
 test('이상한 키는 거절하고 아무것도 바꾸지 않습니다', (t) => {
   const s = sandbox(t)
   fs.mkdirSync(s.loc.cursorDir)
-  for (const bad of ['a b', 'abc\n', 'a\r\nb', '"abc"', "a'b", 'a&calc', '%PATH%', '키', ' abc']) {
+  for (const bad of [' ' + KEY, KEY + '\n', KEY + '\r\n' + KEY, `"${KEY}"`, KEY + '&calc', '%PATH%', '키', 'sk-ant-abc123', 'bmk_live_', 'bmk_otp_' + 'A1b2'.repeat(8), 'Bearer ' + KEY]) {
     assert.throws(() => checkKey(bad), JSON.stringify(bad))
     const r = s.cli(['--all'], { BARUNSMS_API_KEY: bad })
     assert.equal(r.code, 1)
@@ -225,6 +261,21 @@ test('--list, --only, --help', (t) => {
   assert.ok(read(s.loc.cursor).includes('barunsms'))
   assert.match(s.cli(['--help']).out, /--remove/)
   assert.match(s.cli([], {}).out, /「--all」이나 「--only」/)
+  assert.match(s.cli(['--only', 'cursor']).out, /환경 변수 BARUNSMS_API_KEY에 있는 키/)
+})
+
+test('다른 편집기가 깐 code 명령만 보고 VS Code 설정을 만들지 않습니다', (t) => {
+  const s = sandbox(t)
+  for (const name of ['code', 'copilot', 'cursor', 'windsurf']) s.fake(name, '#!/bin/sh\n')
+  assert.match(s.cli(['--all']).out, /찾지 못했습니다/)
+  assert.deepEqual(fs.readdirSync(s.home), [])
+})
+
+test('sudo 로는 돌리지 않습니다', () => {
+  assert.throws(() => refuseSudo({ SUDO_UID: '501' }, 0), /sudo를 빼고/)
+  refuseSudo({ SUDO_UID: '501' }, 501)
+  refuseSudo({}, 0) // 컨테이너처럼 처음부터 root 인 곳
+  refuseSudo({}, undefined) // 윈도우
 })
 
 test('claude 명령이 실패해도 그 출력은 옮기지 않습니다', (t) => {
@@ -236,12 +287,39 @@ test('claude 명령이 실패해도 그 출력은 옮기지 않습니다', (t) =
   assert.match(r.out, /명령이 실패했습니다/)
 })
 
+test('claude 명령이 없으면 넣을 명령을 보여 줍니다', (t) => {
+  const s = sandbox(t)
+  fs.mkdirSync(s.loc.claudeDir)
+  const r = s.cli(['--all'])
+  assert.equal(r.code, 1)
+  assert.match(r.out, /claude mcp add .*<내 API 키>/)
+})
+
+test('클로드 코드에 플러그인이 있으면 그 연결을 덮지 않습니다', (t) => {
+  const s = sandbox(t)
+  s.fake('claude', FAKE_CLAUDE)
+  s.write(s.loc.claudeSettings, '{"enabledPlugins":{"barunsms@barunsms":true}}')
+  const add = s.cli(['--all'])
+  assert.equal(add.code, 0, add.out)
+  assert.match(add.out, /플러그인으로 이미 설치되어 있습니다.*\/plugin configure barunsms@barunsms/)
+  assert.ok(!fs.existsSync(s.loc.claudeState))
+  assert.match(s.cli(['--remove']).out, /claude plugin uninstall barunsms@barunsms/)
+  // 직접 넣은 연결이 이미 있으면 그것이 쓰이므로 새 키로 바꿉니다.
+  s.write(s.loc.claudeState, '{"mcpServers":{"barunsms":{"url":"옛 주소"}}}')
+  assert.match(s.cli(['--all']).out, /클로드 코드: 설정을 넣었습니다/)
+  assert.equal(JSON.parse(read(s.loc.claudeState)).mcpServers.barunsms.url, URL_TEST)
+  // 꺼 둔 플러그인은 없는 것과 같습니다.
+  s.write(s.loc.claudeSettings, '{"enabledPlugins":{"barunsms@barunsms":false}}')
+  s.write(s.loc.claudeState, '{}')
+  assert.match(s.cli(['--all']).out, /클로드 코드: 설정을 넣었습니다/)
+})
+
 test('오픈코드 2 판은 mcp.servers 아래에 적고, .jsonc 만 있으면 새 파일을 만들지 않습니다', (t) => {
   const s = sandbox(t)
   s.fake('opencode', '#!/bin/sh\necho 2.0.1\n')
-  s.write(s.loc.opencodeJsonc, '{}')
+  s.write(s.loc.opencodeJsonc, '{"mcp":{"barunsms":{"type":"remote","url":"1 판 때 넣은 것"}}}')
   assert.equal(s.cli(['--all']).code, 0)
-  assert.ok(JSON.parse(read(s.loc.opencodeJsonc)).mcp.servers.barunsms)
+  assert.deepEqual(JSON.parse(read(s.loc.opencodeJsonc)).mcp, { servers: { barunsms: { type: 'remote', url: URL_TEST, oauth: false, headers } } })
   assert.ok(!fs.existsSync(s.loc.opencode))
   s.cli(['--remove'])
   assert.equal(JSON.parse(read(s.loc.opencodeJsonc)).mcp.servers.barunsms, undefined)
@@ -284,6 +362,16 @@ test('주소는 운영 주소이거나 이 컴퓨터 안만 됩니다', () => {
   }
 })
 
+test('판 번호, 주소, 보내는 순서 안내가 도구마다 같습니다', () => {
+  const file = (f) => read(fileURLToPath(new URL('../' + f, import.meta.url)))
+  const json = (f) => JSON.parse(file(f))
+  const { version } = json('package.json')
+  for (const f of ['gemini-extension.json', 'plugins/barunsms/.claude-plugin/plugin.json', 'plugins/barunsms/.codex-plugin/plugin.json']) assert.equal(json(f).version, version, f)
+  assert.equal(json('gemini-extension.json').mcpServers.barunsms.httpUrl, DEFAULT_URL)
+  for (const f of ['plugins/barunsms/.mcp.json', 'plugins/barunsms/codex.mcp.json']) assert.equal(json(f).mcpServers.barunsms.url, DEFAULT_URL, f)
+  assert.equal(file('skills/barunsms-send/SKILL.md'), file('plugins/barunsms/skills/barunsms-send/SKILL.md'))
+})
+
 test('윈도우와 리눅스의 자리', () => {
   const env = { APPDATA: 'C:\\Users\\a\\AppData\\Roaming' }
   const win = locations({ env, platform: 'win32', home: 'C:\\Users\\a' })
@@ -298,26 +386,42 @@ test('윈도우와 리눅스의 자리', () => {
   assert.equal(spawnSpec('win32', 'C:\\c.exe', ['a']).file, 'C:\\c.exe')
 })
 
-test('손으로 넣은 키는 화면에 보이지 않습니다', { skip: !fs.existsSync('/usr/bin/expect') }, (t) => {
+// 가짜 터미널에서 돌리며 [기다릴 글, 칠 글] 을 차례로 넣습니다.
+const PTY = `
+import os, pty, select, sys, time
+steps = [os.fsencode(s) for s in sys.argv[3:]]
+pid, fd = pty.fork()
+if pid == 0:
+    os.execv(sys.argv[1], sys.argv[1:3])
+seen, end = b'', time.time() + 20
+while time.time() < end:
+    if not select.select([fd], [], [], 1)[0]:
+        continue
+    try:
+        data = os.read(fd, 4096)
+    except OSError:
+        break
+    if not data:
+        break
+    os.write(1, data)
+    seen += data
+    if steps and steps[0] in seen:
+        os.write(fd, steps[1] + b'\\r')
+        seen, steps = b'', steps[2:]
+sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
+`
+const python = process.platform !== 'win32' && which('python3', process.env, process.platform)
+
+test('손으로 넣은 키는 화면에 보이지 않습니다', { skip: !python }, (t) => {
   const s = sandbox(t)
   fs.mkdirSync(s.loc.cursorDir)
   fs.mkdirSync(s.loc.kiroDir)
-  const script = path.join(s.root, 'a.exp')
-  s.write(script, `set timeout 15
-spawn -noecho ${process.execPath} ${BIN}
-expect "모두): "
-send "1\\r"
-expect "API 키: "
-send "${KEY}\\r"
-expect eof
-catch wait r
-exit [lindex $r 3]
-`)
   const env = { ...s.env }
   delete env.BARUNSMS_API_KEY
-  const r = spawnSync('/usr/bin/expect', ['-f', script], { env, encoding: 'utf8', timeout: 30000 })
-  assert.equal(r.status, 0, r.stdout)
-  assert.ok(!r.stdout.includes(KEY) && !r.stdout.includes('barun-test'), r.stdout)
+  const r = spawnSync(python, ['-c', PTY, process.execPath, BIN, '눌러 주세요: ', '1', 'API 키: ', KEY], { env, encoding: 'utf8', timeout: 30000 })
+  assert.equal(r.status, 0, r.stdout + r.stderr)
+  assert.match(r.stdout, /커서: 설정을 넣었습니다/)
+  assert.ok(!r.stdout.includes('bmk_test') && !r.stdout.includes('A1b2'), r.stdout)
   assert.ok(read(s.loc.cursor).includes(KEY))
   assert.ok(!fs.existsSync(s.loc.kiro))
 })
